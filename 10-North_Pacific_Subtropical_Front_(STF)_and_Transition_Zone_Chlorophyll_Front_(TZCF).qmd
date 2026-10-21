@@ -11,15 +11,6 @@ source("_common.R")
 
 ```{r}
 #| include: false
-### Load libraries
-#library(tidyr)
-library(terra)
-library(tidyterra)
-
-```
-
-```{r}
-#| include: false
 
 # Set path to variable: Fisheries Indicators
 # This is where the data are and where the plots will go
@@ -34,81 +25,88 @@ if (!dir.exists(Dir)) {
 #| include: false
 #| warning: false
 
-#----------------------------------------------------------
-#   STF  
-#----------------------------------------------------------
-# Load in first quarter averages for the full time series. 
-# These data are downloaded and regridded in pyFerret using the SAFE_clim_data_download.jnl script
-# load the chlorophyll data for the figure background
-sstRas <- rast(paste0(Dir, '/SAFE_SST_Q1ave_', RptYr, '.nc'))
-sstRas <- rotate(sstRas)  # this changes it from -180 to 360
-# Fix the year indexing and add projection and minmax
-yr <- year(as.Date('1901-01-15') + time(sstRas)*365.25)
-names(sstRas) <- yr
-crs(sstRas) <- '+proj=longlat +datum=WGS84 +no_defs'
-setMinMax(sstRas)
-# Read in 1 degree data for the front index
-sstRas1 <- rast(paste0(Dir, '/SAFE_SST_Q1ave1_', RptYr, '.nc'))
-names(sstRas1) <- yr
-crs(sstRas1) <- '+proj=longlat +datum=WGS84 +no_defs'
-setMinMax(sstRas1)
-# Load the climatology from 1985-2009
-tclimRas <- rast(paste0(Dir, '/SAFE_SST_Q1_clim_1985_2009.nc'))
-tclimRas <- rotate(tclimRas)  # this changes it from -180 to 360
-names(tclimRas) <- 'SST_Clim'
-crs(tclimRas) <- '+proj=longlat +datum=WGS84 +no_defs'
-setMinMax(tclimRas)
+# Center Eckert IV on 150W so the study domain does not cross the projection seam.
+front_projection <- "+proj=eck4 +lon_0=-150 +datum=WGS84 +units=m +no_defs" #"+proj=robin +lon_0=-150 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs"
 
-# Make a 18 degree contour using the 1 degree resolution data and extract the underlying ggplot data
-# I'm doing this for calculating the front index (ave of all lats)
-p <- ggplot() + geom_spatraster_contour(data=sstRas1, breaks=18)
-pp <- ggplot_build(p)$data[[1]]
-pp$lyr <- as.numeric(as.character(pp$lyr))
-# Make the STF index west of 130°W following Shi et al. 2025
-STFindex <- pp %>% 
-  filter(x < 230) %>% 
-  group_by(lyr) %>% 
-  summarise(mean_lat=mean(y, na.rm=T)) %>% 
-  mutate(front = 'STF')
+# Prepare SST or CHL map data once, then reuse the returned list for any year.
+# report_year identifies the input filename; its layers contain the full record.
+prepare_front_series <- function(indicator = c("SST", "CHL"), report_year = RptYr,
+                                 fronts_dir = "Fronts") {
+  indicator <- match.arg(indicator)
+  annual <- rast(file.path(fronts_dir, paste0("SAFE_", indicator, "_Q1ave_", report_year, ".nc")))
+  # These NetCDF files store numeric time as years since 1901-01-15.
+  years <- 1901L + as.integer(time(annual))
+  climo_file <- if (indicator == "SST") {
+    "SAFE_SST_Q1_clim_1985_2009.nc"
+  } else {
+    "SAFE_CHL_Q1_clim_1998_2009_050deg.nc"
+  }
+  climatology <- rast(file.path(fronts_dir, climo_file))
+  if (indicator == "CHL") {
+    # Align the 0-360 climatology longitudes with the negative annual longitudes.
+    ext(climatology) <- as.vector(ext(climatology)) - c(360, 360, 0, 0)
+  }
+  threshold <- if (indicator == "SST") 18 else 0.2
+  # Restrict CHL contouring, not the background, to exclude tropical patches.
+  contour_domain <- if (indicator == "CHL") ext(-180, -120, 25, 45) else ext(annual)
 
-# Make a high res version for plotting
-pHiRes <- ggplot() + geom_spatraster_contour(data=sstRas, breaks=18)
-ppHiRes <- ggplot_build(pHiRes)$data[[1]]
-ppHiRes$lyr <- as.numeric(as.character(ppHiRes$lyr))
+  extract_front <- function(field, smooth = FALSE) {
+    if (smooth) {
+      # Smooth annual CHL map contours only; do not alter backgrounds or indices.
+      field <- focal(field, w = 51, fun = "mean", na.rm = TRUE, na.policy = "omit")
+    }
+    field <- crop(field, contour_domain)
+    contour <- as.contour(field, levels = threshold, maxcells = ncell(field))
+    st_transform(st_as_sf(contour), front_projection)
+  }
 
-# Start a loop over all the years and make a plot with background SST for that year, the current year contour, the climatological contour, and all previous year contours as lighter 'ghost' lines
-#for (i in seq_along(yr)) { # Use this if you are making all the figures starting in 1985
-for (i in which(yr==RptYr)) { # Use this if you are only making a figure for the report year
+  # Cache all projected contours so drawing earlier-year "ghosts" is inexpensive.
+  annual_fronts <- lapply(seq_len(nlyr(annual)), function(layer) {
+    front <- extract_front(annual[[layer]], smooth = indicator == "CHL")
+    front$year <- years[layer]
+    front
+  })
+  annual_fronts <- do.call(rbind, annual_fronts)
+  climatological_front <- extract_front(climatology)
 
-  # Make subset data for the ith year and the ghost lines separately
-  sstNow <- ppHiRes %>% filter(lyr == yr[i])
-  sstGhost <- ppHiRes %>% filter(lyr <= yr[i])
-  
-  psst <- ggplot() +
-    geom_spatraster(data=sstRas[[i]]) +
-    geom_path(data=sstGhost, aes(x, y, group=lyr), color='lightgray', linewidth=0.3) + 
-    geom_spatraster_contour(data=tclimRas, breaks=18, color='black', linetype='dashed', linewidth=0.7) +
-    geom_path(data=sstNow, aes(x, y, group=lyr), color='black', linewidth=0.5) +
-    coord_sf(expand = F, xlim=c(180,240), ylim=c(5,45)) +
-    #borders('world2', fill='#A5A5A5', colour='gray40', linewidth=0.2) +
-    annotation_borders('world2', fill='#A5A5A5', colour='gray40', linewidth=0.2) +
-    annotate('text', x=-Inf, y=Inf, label=yr[i], vjust=2, hjust=-0.5) +
-    scale_fill_gradientn(name = "SST", colors = rev(nmfs_palette('waves')(3)), limits = c(3.9, 30)) + #indicator-dependent color and scale from above
-    scale_y_continuous(breaks=seq(5,45,by=10)) +
-xlab("") + ylab("") +
-    theme_bw() + 
-    theme(panel.grid = element_line(color = "black", linewidth = 0.1),
-          legend.background = element_rect(fill = 'transparent'),
-          legend.key.height = unit(1, "null"),
-          legend.key.width = unit(0.5, 'cm'),
-          legend.margin = margin(0, 0, 0, 0),
-          legend.text = element_text(size = 10),
-          plot.title = element_text(hjust = 0.5)) + 
-    guides(fill = guide_colorbar(title.position='right', title="Temperature (°C)",
-                                 title.theme=element_text(angle=270, hjust=0.5, vjust=0.5)))
-  
-  #ggsave(filename = paste0(Dir, '/STFfigures/SAFE_STFfigs_', yr[i], '_terra.png'), plot = psst, width=6, height=4, dpi=300, units='in')
+  # Densify the geographic domain edges before projection to form a curved frame.
+  domain <- unname(as.vector(ext(annual)))
+  outline <- st_polygon(list(matrix(c(
+    domain[1], domain[3], domain[2], domain[3],
+    domain[2], domain[4], domain[1], domain[4],
+    domain[1], domain[3]
+  ), ncol = 2, byrow = TRUE)))
+  outline <- st_sfc(outline) |>
+    st_segmentize(dfMaxLength = 0.5) |>
+    st_set_crs(4326) |>
+    st_transform(front_projection) |>
+    st_sf()
+  # Split land at the projection seam, then clip in projected coordinates.
+  land <- ne_countries(scale = "medium", returnclass = "sf") |>
+    st_break_antimeridian(lon_0 = -150) |>
+    st_make_valid() |>
+    st_transform(front_projection)
+  land <- suppressWarnings(st_intersection(land, outline))
+
+  # Geographic text labels replace the projected coordinate axes because the projected axes
+  # do not curve and force labels along a square box outline. 
+  latitude_ticks <- seq(10, 40, 10)
+  longitude_ticks <- seq(-180, -120, 10)
+  latitude_labels <- st_as_sf(data.frame(
+    lon = domain[1] - 1.5, lat = latitude_ticks,
+    label = paste0(latitude_ticks, "\u00b0N")
+  ), coords = c("lon", "lat"), crs = 4326)
+  longitude_labels <- st_as_sf(data.frame(
+    lon = longitude_ticks, lat = domain[3] - 1.5,
+    label = ifelse(longitude_ticks == -180, "180\u00b0", paste0(abs(longitude_ticks), "\u00b0W"))
+  ), coords = c("lon", "lat"), crs = 4326)
+
+  list(indicator = indicator, annual = annual, years = years,
+       fronts = annual_fronts, climatology = climatological_front,
+       outline = outline, land = land,
+       latitude_labels = latitude_labels, longitude_labels = longitude_labels)
 }
+
 
 ```
 
@@ -116,111 +114,317 @@ xlab("") + ylab("") +
 #| include: false
 #| warning: false
 
-#----------------------------------------------------------
-#   TCZF
-#----------------------------------------------------------
-# load the chlorophyll data for the figure background
-chlRas <- rast(paste0(Dir, '/SAFE_CHL_Q1ave_', RptYr, '.nc'))
-chlRas <- rotate(chlRas)  # this changes it from -180 to 360
-# Fix the year indexing and add projection and minmax
-yr <- year(as.Date('1901-01-15') + time(chlRas)*365.25)  # the time stamp is saved as depth in this file
-names(chlRas) <- yr
-crs(chlRas) <- '+proj=longlat +datum=WGS84 +no_defs'
-setMinMax(chlRas)
+# Return a ggplot for one year from prepare_front_series(); do not save it here.
+# Current front: solid black; climatology: dashed black; earlier fronts: light gray.
+plot_front_year <- function(series, year = tail(series$years, 1)) {
+  layer <- match(year, series$years)
+  # Bilinear reprojection is for display; masking prevents spill outside the frame.
+  background <- project(series$annual[[layer]], front_projection, method = "bilinear", mask = TRUE)
+  previous <- series$fronts[series$fronts$year < year, ]
+  current <- series$fronts[series$fronts$year == year, ]
+  year_label <- st_as_sf(data.frame(
+    lon = xmin(series$annual) + 1.5, lat = ymax(series$annual) - 1.5,
+    label = as.character(year)
+  ), coords = c("lon", "lat"), crs = 4326)
 
-# And 1 degree resolution for the contour line and for the front index calculations
-chlRas1 <- rast(paste0(Dir, '/SAFE_CHL_Q1ave1_', RptYr, '.nc'))
-names(chlRas1) <- yr
-crs(chlRas1) <- '+proj=longlat +datum=WGS84 +no_defs'
-setMinMax(chlRas1)
-
-# # 0.5 degree resolution
-# chlRas05 <- rast(paste0(Dir, '/SAFE_CHL_Q1ave050_', RptYr, '.nc'))
-# names(chlRas05) <- yr
-# crs(chlRas05) <- '+proj=longlat +datum=WGS84 +no_defs'
-# setMinMax(chlRas05)
-
-# load the climatology
-cclimRas <- rast(paste0(Dir, '/SAFE_CHL_Q1_clim_1998_2009_050deg.nc'))
-names(cclimRas) <- 'CHL_Clim'
-crs(cclimRas) <- '+proj=longlat +datum=WGS84 +no_defs'
-setMinMax(cclimRas)
-# cut the climatology at 26°N to avoid the southern contour line
-extN <- ext(cclimRas)
-extN$ymin <- 26
-cclimRas <- crop(cclimRas, extN)
-
-# Make a 0.2 contour and extract the underlying ggplot data
-# I'm doing this because the chl data is messy, and this way I can pick just the longest contour and plot that
-# This is also helpful for calculating the front index (ave of all lats)
-p <- ggplot() + geom_spatraster_contour(data=chlRas1, breaks=0.2)
-pp <- ggplot_build(p)$data[[1]]
-pp$lyr <- as.numeric(as.character(pp$lyr))
-
-# Find the longest contour for each year
-pieceMax <- pp %>%
-  group_by(lyr, piece) %>%
-  summarise(length=n()) %>%
-  slice_max(length) %>% 
-  ungroup()
-# join the contour data with the longest piece data to remove all data but for the longest contour
-contourDat <- left_join(pieceMax, pp)
-# Make the tzcf index (the mean lat for each year) west of 130°W following Shi et al. 2025
-TZCFindex <- contourDat %>% 
-  filter(x < 230) %>% 
-  group_by(lyr) %>% 
-  summarise(mean_lat=mean(y, na.rm=T)) %>% 
-  mutate(front = 'TZCF')
-
-# Start a loop over all the years and make a plot with background chl for that year, the current year contour, the climatological contour, and all previous year contours as lighter 'ghost' lines
-#for (i in seq_along(yr)) { # Use this if you are making all the figures starting in 1985
-for (i in which(yr==RptYr)) { # Use this if you are only making a figure for the report year
-  # Subset by year and rescale the spatraster for better color plotting
-  test <- chlRas[[i]]
-  test2 <- ifel(test < 1, test*500, test+499)
-  # Make subset data for the ith year and the ghost lines separately
-  chlNow <- contourDat %>% filter(lyr == yr[i])
-  chlGhost <- contourDat %>% filter(lyr <= yr[i])
-  
-  # make plot
-  pchl <- ggplot() +
-    geom_spatraster(data=test2) +
-    geom_path(data=chlGhost, aes(x, y, group=lyr), color='lightgray', linewidth=0.3) + 
-    geom_spatraster_contour(data=cclimRas, breaks=0.2, color='black', linetype='dashed', linewidth=0.5) +
-    geom_path(data=chlNow, aes(x, y, group=lyr), color='black', linewidth=0.5) +
-    annotation_borders('world2', fill='#A5A5A5', colour='gray40', linewidth=0.2) +
-    annotate('text', x=-Inf, y=Inf, label=yr[i], vjust=2, hjust=-0.5) +
-    coord_sf(expand = F, xlim=c(180,240), ylim=c(5,45)) +
-    scale_y_continuous(breaks=seq(5,45,by=10)) +
-    scale_fill_gradientn(name = "CHL", colors =
-                           c(nmfs_palette('seagrass')(32),'black'),
-                         values=scales::rescale(c(seq(0,200,10),
-                                                  seq(225,500,25),519)),
-                         breaks=c(seq(0,500,50),519), labels= ~ifelse(.x<500, .x/500, .x-499), limits=c(0,519)) + # we have to undo the rescaling that we did in the geom_raster for the labels
-    xlab("") + ylab("") +
-    theme_bw() +
-    theme(
-      panel.grid = element_line(color = "black", linewidth = 0.1),
-      legend.background = element_rect(fill = 'transparent'),
-      legend.key.height = unit(1, "null"),
-      legend.key.width = unit(0.5, 'cm'),
-      legend.margin = margin(0, 0, 0, 0),
-      legend.text = element_text(size = 10),
-      plot.title = element_text(hjust = 0.5)
-  ) +
-  guides(fill = guide_colorbar(
-    title.position = 'right',
-    title = expression(Chlorophyll - a ~ Concentration ~ (mg / m^3)),
-    title.theme = element_text(
-      angle = 270,
-      hjust = 0.5,
-      vjust = 0.5
+  # Fixed scales permit year-to-year comparison; out-of-range colors are clamped.
+  # CHL values above 1 mg/m^3 retain their data values but share the darkest color.
+  fill_scale <- if (series$indicator == "SST") {
+    scale_fill_gradientn(
+      colours = rev(nmfs_palette("waves")(3)), limits = c(4, 30),
+      oob = scales::squish, na.value = "transparent",
+      name = "Sea surface temperature (\u00b0C)"
     )
-  ))
-  
-  #ggsave(filename = paste0(Dir, '/TZCFfigures/SAFE_TZCFfigs_', yr[i], '_terra.png'), plot = pchl, width=6, height=4, dpi=300, units='in')
-  
+  } else {
+    scale_fill_gradientn(
+      colours = nmfs_palette("seagrass")(32), limits = c(0, 1),
+      breaks = seq(0, 1, 0.2), oob = scales::squish,
+      na.value = "transparent",
+      name = expression(Chlorophyll-a~concentration~(mg/m^3))
+    )
+  }
+  bounds <- st_bbox(series$outline)
+
+  # Keep only the fill color bar in the guide; contour styles are fixed aesthetics.
+  ggplot() +
+    geom_spatraster(data = background, maxcell = ncell(background)) +
+    geom_sf(data = previous, colour = "gray90", linewidth = 0.3, show.legend = FALSE) +
+    geom_sf(data = series$climatology, colour = "black", linetype = "dashed", linewidth = 0.8, show.legend = FALSE) +
+    geom_sf(data = current, colour = "black", linewidth = 0.6, show.legend = FALSE) +
+    geom_sf(data = series$land, fill = "gray80", colour = "gray50", linewidth = 0.2) +
+    geom_sf(data = series$outline, fill = NA, colour = "gray50", linewidth = 0.5) +
+    geom_sf_text(data = year_label, aes(label = label), size = 5, fontface = "bold", hjust = 0, vjust = 1) +
+    geom_sf_text(data = series$latitude_labels, aes(label = label), size = 4, hjust = 1, colour = "gray30") +
+    geom_sf_text(data = series$longitude_labels, aes(label = label), size = 4, vjust = 1, colour = "gray30") +
+    fill_scale +
+    guides(fill = guide_colourbar(direction = "horizontal", title.position = "top",
+                                  title.hjust = 0.5, barwidth = grid::unit(14.6, "cm"),
+                                  barheight = grid::unit(0.35, "cm"), order = 1)) +
+    coord_sf(crs = front_projection,
+             xlim = bounds[c("xmin", "xmax")], ylim = bounds[c("ymin", "ymax")],
+             expand = FALSE, clip = "off") +
+    labs(x = NULL, y = NULL) +
+    theme_minimal(base_size = 12) +
+    theme(panel.grid = element_blank(), axis.text = element_blank(),
+          axis.ticks = element_blank(), legend.position = "top",
+          legend.box = "vertical", legend.title = element_text(face = "bold"),
+          legend.box.margin = margin(b=-15, unit = 'pt'),
+          plot.margin = margin(10, 20, 30, 45))
 }
+```
+
+```{r}
+#| include: false
+#| warning: false
+
+# Export selected years (default: every layer) and invisibly return their paths.
+# EckertIV subfolders preserve the older figures; matching export names overwrite.
+save_front_maps <- function(series, fronts_dir = "Fronts", years = series$years,
+                            width = 9, height = 7, dpi = 300) {
+  prefix <- if (series$indicator == "SST") "STF" else "TZCF"
+  output_dir <- file.path(fronts_dir, paste0(prefix, "figures"), "EckertIV")
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+  files <- file.path(output_dir, paste0(prefix, "_", years, ".png"))
+  for (index in seq_along(years)) {
+    message("Saving ", prefix, " ", years[index])
+    ggsave(files[index], plot_front_year(series, years[index]),
+           width = width, height = height, dpi = dpi, bg = "white")
+  }
+  invisible(files)
+}
+```
+
+```{r}
+#| include: false
+#| warning: false
+
+# Cache the map contours and geography once for previews and all annual exports.
+sst_fronts <- prepare_front_series("SST", report_year = RptYr)
+chl_fronts <- prepare_front_series("CHL", report_year = RptYr)
+
+# Export every year by default. Use years = report_year to save only the latest map.
+# Re-running overwrites matching PNGs in the EckertIV subfolders, not older originals.
+sst_files <- save_front_maps(sst_fronts)
+chl_files <- save_front_maps(chl_fronts)
+```
+
+
+```{r}
+#| include: false
+#| warning: false
+
+# #----------------------------------------------------------
+# #   STF  
+# #----------------------------------------------------------
+# # Load in first quarter averages for the full time series. 
+# # These data are downloaded and regridded in pyFerret using the SAFE_clim_data_download.jnl script
+# # load the sst data for the figure background
+# sstRas <- rast(paste0(Dir, '/SAFE_SST_Q1ave_', RptYr, '.nc'))
+# sstRas <- rotate(sstRas)  # this changes it from -180 to 360
+# # Fix the year indexing and add projection and minmax
+# yr <- year(as.Date('1901-01-15') + time(sstRas)*365.25)
+# names(sstRas) <- yr
+# crs(sstRas) <- '+proj=longlat +datum=WGS84 +no_defs'
+# setMinMax(sstRas)
+# # Read in 1 degree data for the front index
+# sstRas1 <- rast(paste0(Dir, '/SAFE_SST_Q1ave1_', RptYr, '.nc'))
+# names(sstRas1) <- yr
+# crs(sstRas1) <- '+proj=longlat +datum=WGS84 +no_defs'
+# setMinMax(sstRas1)
+# # Load the climatology from 1985-2009
+# tclimRas <- rast(paste0(Dir, '/SAFE_SST_Q1_clim_1985_2009.nc'))
+# tclimRas <- rotate(tclimRas)  # this changes it from -180 to 360
+# names(tclimRas) <- 'SST_Clim'
+# crs(tclimRas) <- '+proj=longlat +datum=WGS84 +no_defs'
+# setMinMax(tclimRas)
+# 
+# # Make a 18 degree contour using the 1 degree resolution data and extract the underlying ggplot data
+# # I'm doing this for calculating the front index (ave of all lats)
+# p <- ggplot() + geom_spatraster_contour(data=sstRas1, breaks=18)
+# pp <- ggplot_build(p)$data[[1]]
+# pp$lyr <- as.numeric(as.character(pp$lyr))
+# # Make the STF index west of 130°W following Shi et al. 2025
+# STFindex <- pp %>% 
+#   filter(x < 230) %>% 
+#   group_by(lyr) %>% 
+#   summarise(mean_lat=mean(y, na.rm=T)) %>% 
+#   mutate(front = 'STF')
+# 
+# # Make a high res version for plotting
+# pHiRes <- ggplot() + geom_spatraster_contour(data=sstRas, breaks=18)
+# ppHiRes <- ggplot_build(pHiRes)$data[[1]]
+# ppHiRes$lyr <- as.numeric(as.character(ppHiRes$lyr))
+# 
+# # Start a loop over all the years and make a plot with background SST for that year, the current year contour, the climatological contour, and all previous year contours as lighter 'ghost' lines
+# #for (i in seq_along(yr)) { # Use this if you are making all the figures starting in 1985
+# for (i in which(yr==RptYr)) { # Use this if you are only making a figure for the report year
+# 
+#   # Make subset data for the ith year and the ghost lines separately
+#   sstNow <- ppHiRes %>% filter(lyr == yr[i])
+#   sstGhost <- ppHiRes %>% filter(lyr <= yr[i])
+#   
+#   psst <- ggplot() +
+#     geom_spatraster(data=sstRas[[i]]) +
+#     geom_path(data=sstGhost, aes(x, y, group=lyr), color='lightgray', linewidth=0.3) + 
+#     geom_spatraster_contour(data=tclimRas, breaks=18, color='black', linetype='dashed', linewidth=0.7) +
+#     geom_path(data=sstNow, aes(x, y, group=lyr), color='black', linewidth=0.5) +
+#     coord_sf(expand = F, xlim=c(180,240), ylim=c(5,45)) +
+#     #borders('world2', fill='#A5A5A5', colour='gray40', linewidth=0.2) +
+#     annotation_borders('world2', fill='#A5A5A5', colour='gray40', linewidth=0.2) +
+#     annotate('text', x=-Inf, y=Inf, label=yr[i], vjust=2, hjust=-0.5) +
+#     scale_fill_gradientn(name = "SST", colors = rev(nmfs_palette('waves')(3)), limits = c(3.9, 30)) + #indicator-dependent color and scale from above
+#     scale_y_continuous(breaks=seq(5,45,by=10)) +
+# xlab("") + ylab("") +
+#     theme_bw() + 
+#     theme(panel.grid = element_line(color = "black", linewidth = 0.1),
+#           legend.background = element_rect(fill = 'transparent'),
+#           legend.key.height = unit(1, "null"),
+#           legend.key.width = unit(0.5, 'cm'),
+#           legend.margin = margin(0, 0, 0, 0),
+#           legend.text = element_text(size = 10),
+#           plot.title = element_text(hjust = 0.5)) + 
+#     guides(fill = guide_colorbar(title.position='right', title="Temperature (°C)",
+#                                  title.theme=element_text(angle=270, hjust=0.5, vjust=0.5)))
+#   
+#   #ggsave(filename = paste0(Dir, '/STFfigures/SAFE_STFfigs_', yr[i], '_terra.png'), plot = psst, width=6, height=4, dpi=300, units='in')
+# }
+
+```
+
+```{r}
+#| include: false
+#| warning: false
+
+# #----------------------------------------------------------
+# #   TCZF
+# #----------------------------------------------------------
+# # load the chlorophyll data for the figure background
+# chlRas <- rast(paste0(Dir, '/SAFE_CHL_Q1ave_', RptYr, '.nc'))
+# chlRas <- rotate(chlRas)  # this changes it from -180 to 360
+# # Fix the year indexing and add projection and minmax
+# yr <- year(as.Date('1901-01-15') + time(chlRas)*365.25)  # the time stamp is saved as depth in this file
+# names(chlRas) <- yr
+# crs(chlRas) <- '+proj=longlat +datum=WGS84 +no_defs'
+# setMinMax(chlRas)
+# 
+# # And 1 degree resolution for the contour line and for the front index calculations
+# chlRas1 <- rast(paste0(Dir, '/SAFE_CHL_Q1ave1_', RptYr, '.nc'))
+# names(chlRas1) <- yr
+# crs(chlRas1) <- '+proj=longlat +datum=WGS84 +no_defs'
+# setMinMax(chlRas1)
+# 
+# # # 0.5 degree resolution
+# # chlRas05 <- rast(paste0(Dir, '/SAFE_CHL_Q1ave050_', RptYr, '.nc'))
+# # names(chlRas05) <- yr
+# # crs(chlRas05) <- '+proj=longlat +datum=WGS84 +no_defs'
+# # setMinMax(chlRas05)
+# 
+# # load the climatology
+# cclimRas <- rast(paste0(Dir, '/SAFE_CHL_Q1_clim_1998_2009_050deg.nc'))
+# names(cclimRas) <- 'CHL_Clim'
+# crs(cclimRas) <- '+proj=longlat +datum=WGS84 +no_defs'
+# setMinMax(cclimRas)
+# # cut the climatology at 26°N to avoid the southern contour line
+# extN <- ext(cclimRas)
+# extN$ymin <- 26
+# cclimRas <- crop(cclimRas, extN)
+# 
+# # Make a 0.2 contour and extract the underlying ggplot data
+# # I'm doing this because the chl data is messy, and this way I can pick just the longest contour and plot that
+# # This is also helpful for calculating the front index (ave of all lats)
+# p <- ggplot() + geom_spatraster_contour(data=chlRas1, breaks=0.2)
+# pp <- ggplot_build(p)$data[[1]]
+# pp$lyr <- as.numeric(as.character(pp$lyr))
+# 
+# # Find the longest contour for each year
+# pieceMax <- pp %>%
+#   group_by(lyr, piece) %>%
+#   summarise(length=n()) %>%
+#   slice_max(length) %>% 
+#   ungroup()
+# # join the contour data with the longest piece data to remove all data but for the longest contour
+# contourDat <- left_join(pieceMax, pp)
+# # Make the tzcf index (the mean lat for each year) west of 130°W following Shi et al. 2025
+# TZCFindex <- contourDat %>% 
+#   filter(x < 230) %>% 
+#   group_by(lyr) %>% 
+#   summarise(mean_lat=mean(y, na.rm=T)) %>% 
+#   mutate(front = 'TZCF')
+# 
+# # Start a loop over all the years and make a plot with background chl for that year, the current year contour, the climatological contour, and all previous year contours as lighter 'ghost' lines
+# #for (i in seq_along(yr)) { # Use this if you are making all the figures starting in 1985
+# for (i in which(yr==RptYr)) { # Use this if you are only making a figure for the report year
+#   # Subset by year and rescale the spatraster for better color plotting
+#   test <- chlRas[[i]]
+#   test2 <- ifel(test < 1, test*500, test+499)
+#   # Make subset data for the ith year and the ghost lines separately
+#   chlNow <- contourDat %>% filter(lyr == yr[i])
+#   chlGhost <- contourDat %>% filter(lyr <= yr[i])
+#   
+#   # make plot
+#   pchl <- ggplot() +
+#     geom_spatraster(data=test2) +
+#     geom_path(data=chlGhost, aes(x, y, group=lyr), color='lightgray', linewidth=0.3) + 
+#     geom_spatraster_contour(data=cclimRas, breaks=0.2, color='black', linetype='dashed', linewidth=0.5) +
+#     geom_path(data=chlNow, aes(x, y, group=lyr), color='black', linewidth=0.5) +
+#     annotation_borders('world2', fill='#A5A5A5', colour='gray40', linewidth=0.2) +
+#     annotate('text', x=-Inf, y=Inf, label=yr[i], vjust=2, hjust=-0.5) +
+#     coord_sf(expand = F, xlim=c(180,240), ylim=c(5,45)) +
+#     scale_y_continuous(breaks=seq(5,45,by=10)) +
+#     scale_fill_gradientn(name = "CHL", colors =
+#                            c(nmfs_palette('seagrass')(32),'black'),
+#                          values=scales::rescale(c(seq(0,200,10),
+#                                                   seq(225,500,25),519)),
+#                          breaks=c(seq(0,500,50),519), labels= ~ifelse(.x<500, .x/500, .x-499), limits=c(0,519)) + # we have to undo the rescaling that we did in the geom_raster for the labels
+#     xlab("") + ylab("") +
+#     theme_bw() +
+#     theme(
+#       panel.grid = element_line(color = "black", linewidth = 0.1),
+#       legend.background = element_rect(fill = 'transparent'),
+#       legend.key.height = unit(1, "null"),
+#       legend.key.width = unit(0.5, 'cm'),
+#       legend.margin = margin(0, 0, 0, 0),
+#       legend.text = element_text(size = 10),
+#       plot.title = element_text(hjust = 0.5)
+#   ) +
+#   guides(fill = guide_colorbar(
+#     title.position = 'right',
+#     title = expression(Chlorophyll - a ~ Concentration ~ (mg / m^3)),
+#     title.theme = element_text(
+#       angle = 270,
+#       hjust = 0.5,
+#       vjust = 0.5
+#     )
+#   ))
+#   
+#   #ggsave(filename = paste0(Dir, '/TZCFfigures/SAFE_TZCFfigs_', yr[i], '_terra.png'), plot = pchl, width=6, height=4, dpi=300, units='in')
+#   
+# }
+
+```
+
+```{r}
+#| message: false
+#| warning: false
+#| include: false
+# TZCFront data is downloaded from the OceanWatch website https://oceanwatch.pifsc.noaa.gov/indicators-longline.html
+TZCF <- read.csv(paste0('Fronts/longline-front-', RptYr+1, '-add-clim.csv'))
+
+# isolate Jan - Mar and average each year
+TZCFindex <- TZCF |> 
+  mutate(Date = as.Date(Date, format='%m/%d/%Y'), Month = month(Date), Year = year(Date)) |> 
+  filter(Month <= 3) |> 
+  group_by(Year) |> 
+  summarise(mean_lat = mean(Lat, na.rm=T), Lat_clim = mean(Lat_clim, na.rm=T)) |> 
+  select(-Lat_clim) 
+
+# For the STF we are using the mean location of the summay data above. 
+STFindex <- st_transform(sst_fronts$fronts, 4326) |> 
+  st_coordinates() |> 
+  as.tibble() |> 
+  mutate(Year = L1+1984) |> 
+  group_by(Year) |> 
+  summarize(mean_lat = mean(Y))
 
 ```
 
@@ -232,52 +436,33 @@ for (i in which(yr==RptYr)) { # Use this if you are only making a figure for the
 # Make a plot for both the TZCF and STF index. 
 # We defined the index as the mean latitude for the front between 180-120°W (following Shi et al. 2025)
 # make a plot
-Index <- rbind(TZCFindex, STFindex) %>% 
-  dplyr::rename(year = lyr)
+
 
 # Make linear models and extract slope, intercept, and p-values
 # STF
-lmSTF <- lm(mean_lat ~ lyr, data = STFindex)
+lmSTF <- lm(mean_lat ~ Year, data = STFindex)
 f <- summary(lmSTF)$fstatistic
 pSTF <- pf(f[1], f[2], f[3], lower.tail = FALSE)
 interceptSTF <- coef(lmSTF)[1]
 slopeSTF <- coef(lmSTF)[2]
 # TZCF
-lmTZCF <- lm(mean_lat ~ lyr, data = TZCFindex)
+lmTZCF <- lm(mean_lat ~ Year, data = TZCFindex)
 f <- summary(lmTZCF)$fstatistic
 pTZCF <- pf(f[1], f[2], f[3], lower.tail = FALSE)
 slopeTZCF <- coef(lmTZCF)[2]
 interceptTZCF <- coef(lmTZCF)[1]
 
-# Create color palette for easy reference 
+# Adding one more color on to the 'oceans' palette. 
 oceans <- nmfs_palette("oceans")(4) # 1 = report_year, 3 = previous years
-crustacean <- nmfs_palette("crustacean")(4) # 1 = linear trend
-coral <- nmfs_palette("coral")(3) # 3 = annual average for Rpt Yr
-ann_grey <- "#A5AAAF" # annual means; in NMFS branding guide as dove gray tint 1
-waves <- nmfs_palette("waves")(3) # annual means; in NMFS branding guide but not in package
-seagrass <- nmfs_palette("seagrass")(3)
-
-# Defining the theme up front so we don't have to repeat it
-plotTheme <- theme_minimal() +
-  theme(panel.border = element_rect(color='#F1F3F3'),
-        panel.grid.major = element_line(color='#F1F3F3'),
-        panel.grid.minor = element_blank(),
-        panel.background = element_blank(),
-        plot.background = element_blank(),
-        axis.title = element_text(size=14, face="bold"), 
-        axis.text = element_text(size=12),
-        legend.position = 'bottom', 
-        legend.background = element_rect_round(fill = 'gray90', color='transparent', radius = 0.3),
-        legend.text = element_text(size=10), legend.key.spacing.y = unit(-0.13,'cm'), legend.key.spacing.x = unit(0.5,'cm'))
 
 # Make plot
 ptrend <- ggplot() +
-  geom_line(data = STFindex, aes(x = lyr, y = mean_lat, color='L1'), linewidth=1) +
-  geom_line(data = TZCFindex, aes(x = lyr, y = mean_lat, color='L2'), linewidth=1) +
-  geom_smooth(data = STFindex, aes(x = lyr, y = mean_lat, color='L3'), method='lm', se=F, formula = y ~ x) +
-  geom_smooth(data = TZCFindex, aes(x = lyr, y = mean_lat, color='L4'), method='lm', se=F, formula = y ~ x) +
-  geom_line(data = STFindex %>% filter(lyr>=(RptYr-1)), aes(x = lyr, y = mean_lat, color="L5"), linewidth=1) +
-  geom_line(data = TZCFindex %>% filter(lyr>=(RptYr-1)), aes(x = lyr, y = mean_lat, color="L6"), linewidth=1) +
+  geom_line(data = STFindex, aes(x = Year, y = mean_lat, color='L1'), linewidth=1) +
+  geom_line(data = TZCFindex, aes(x = Year, y = mean_lat, color='L2'), linewidth=1) +
+  geom_smooth(data = STFindex, aes(x = Year, y = mean_lat, color='L3'), method='lm', se=F, formula = y ~ x) +
+  geom_smooth(data = TZCFindex, aes(x = Year, y = mean_lat, color='L4'), method='lm', se=F, formula = y ~ x) +
+  geom_line(data = STFindex %>% filter(Year>=(RptYr-1)), aes(x = Year, y = mean_lat, color="L5"), linewidth=1) +
+  geom_line(data = TZCFindex %>% filter(Year>=(RptYr-1)), aes(x = Year, y = mean_lat, color="L6"), linewidth=1) +
   scale_color_manual(values = c(
     'L1' = oceans[4],
     'L2' = waves[3],
@@ -308,14 +493,10 @@ ptrend <- ggplot() +
 #| fig.align: 'center'
 #| fig-width: 7
 #| fig-height: 4
-#| out-width: "95%"
+#| out-width: "100%"
 
-psst
-
-# Figure caption text
-# Average position of the subtropical front (STF) in 2023 (solid black line), over the 1985–2009 average (dotted line), locations from previous years (1985–2024; solid grey lines), and ocean temperatures for the first quarter of 2024 (shaded). 
-
-#knitr::include_graphics(paste0(Dir, '/SAFE_STFmap_', RptYr, '.png'))
+# Include the path to your locally saved image file here
+knitr::include_graphics(file.path(Dir, 'STFfigures', 'EckertIV', paste0('STF_', RptYr, '.png')))
 
 ```
 
@@ -329,14 +510,9 @@ psst
 #| fig.align: 'center'
 #| fig-width: 7
 #| fig-height: 4
-#| out-width: "95%"
+#| out-width: "100%"
 
-pchl
-
-# Figure caption text
-# Average position of the transition zone chlorophyll front (TZCF) in 2023 (solid black line) over the 1998–2009 average (dotted black line) and ocean color for the first quarter of 2023 (shaded).  
-
-#knitr::include_graphics(paste0(Dir, '/SAFE_TZCFmap_', RptYr, '.png'))
+knitr::include_graphics(file.path(Dir, 'TZCFfigures', 'EckertIV', paste0('TZCF_', RptYr, '.png')))
 
 ```
 
@@ -351,7 +527,7 @@ pchl
 #| fig-height: 4
 #| out-width: "90%"
 
-ptrend
+#ptrend
 
 # Figure caption text
 # Average position of the transition zone chlorophyll front (TZCF) in 2023 (solid black line) over the 1998–2009 average (dotted black line) and ocean color for the first quarter of 2023 (shaded).  
@@ -362,7 +538,7 @@ ptrend
 
 **Rationale:** The STF is targeted by the swordfish fishery. Additionally, both the STF and TZCF are used as migration and foraging corridors by both commercially valuable and protected species. Northward displacement of the frontal zone can increase the distance fishing vessels must travel to set their gear. This can, in turn, increase operational expenses. The positions of the fronts vary in response to natural climate variations. Long-term northward displacement of the frontal zone may also result from anthropogenic climate change.\
 \
-**Status:** During the first quarter of `r RptYr`, the STF was north of average across the entirety of the fishing grounds. Though, unlike 2022, it was not near its historical northern limits except east of 140°W. The TZCF was north of average across the entirety of the fishing grounds, and west of 155°W it neared its historical northern limits. The STF and TZCF index both show a significant positive trend with a rate of increase of `r signif(slopeSTF,1)` and `r signif(slopeTZCF,1)` degrees longitude per year respectively. The STF has shifted north by `r signif(STFindex$mean_lat[which(STFindex$lyr == RptYr)]-STFindex$mean_lat[1],3)` degrees since 1985 and the TZCF by `r signif(TZCFindex$mean_lat[which(TZCFindex$lyr == RptYr)]-TZCFindex$mean_lat[1],3)` since 1998. \
+**Status:** During the first quarter of `r RptYr`, the STF was north of average across the entirety of the fishing grounds. Though, unlike 2022, it was not near its historical northern limits except east of 140°W. The TZCF was north of average across the entirety of the fishing grounds, and west of 155°W it neared its historical northern limits. The STF and TZCF index both show a significant positive trend with a rate of increase of `r signif(slopeSTF,1)` and `r signif(slopeTZCF,1)` degrees longitude per year respectively. The STF has shifted north by `r signif(STFindex$mean_lat[which(STFindex$Year == RptYr)]-STFindex$mean_lat[1],3)` degrees since 1985 and the TZCF by `r signif(TZCFindex$mean_lat[which(TZCFindex$Year == RptYr)]-TZCFindex$mean_lat[1],3)` since 1998. \
 \
 **Description:** The subtropical front (STF) is marked by the 18 °C sea surface temperature (SST) isotherm and the transition zone chlorophyll front (TZCF) by the 0.2 mg/m^3^ chl-a isopleth [@Bograd2004-vs; @Polovina2001-nk]. They roughly mark the northern boundary of the North Pacific subtropical gyre as well as the northern extent of the Hawaiʻi-based longline fishery. Both fronts migrate meridionally on a seasonal basis and their positions are impacted by the phase of the El Niño – Southern Oscillation (ENSO). Due to significant seasonal variation, the climatology, anomaly, and trend (`r RptYr`) are presented for the first quarter of the year only. The STF is determined from CoralTemp data (see SST indicator) and the TZCF is determined from ESA CCI data (see Section 0).The STF and TZCF indexes measure the latitudinal shifts of the fronts between 180° and 130°W, following @Shi2025-ot.\
 \
